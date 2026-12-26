@@ -18,7 +18,7 @@ export function createSimulation(stage) {
   const robot = createRobot(scene, store, environment);
   const arm = createArm(scene, store.state, environment, robot);
   const sensors = createSensors(scene, store, environment, robot);
-  const drone = createDrone(scene, store, robot);
+  const drone = createDrone(scene, store, robot, [arm.tip, sensors.mastCamera]);
   const missions = createMissions(store, { environment, robot, arm, sensors, drone });
   const telemetry = createTelemetry(store, environment);
   const parts = { stage, environment, robot, arm, sensors, drone, telemetry, missions };

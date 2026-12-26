@@ -9,7 +9,7 @@ const percent = (v) => `${Math.round(v)} %`;
 
 const button = (label, run, options = {}) => ({ type: 'button', label, run, ...options });
 const toggle = (label, get, set, options = {}) => ({ type: 'toggle', label, get, set, ...options });
-const slider = (label, range, step, format, get, set) => ({ type: 'slider', label, range, step, format, get, set });
+const slider = (label, range, step, format, get, set, options = {}) => ({ type: 'slider', label, range, step, format, get, set, ...options });
 
 const inPose = (state, name) => Object.entries(POSES[name]).every(([key, value]) => state.body[key] === value);
 const jointValue = (joint) => (state) => {
@@ -55,12 +55,12 @@ function describeSections(c) {
     ] },
     { id: 'leg', title: 'Individual Leg Control', short: 'Leg', items: [
       { type: 'legs' },
-      slider('Hip Rotation', LIMITS.hip, 1, degrees, jointValue('hip'), (v) => c.setJoint('hip', v)),
-      slider('Knee Bend', LIMITS.knee, 1, degrees, jointValue('knee'), (v) => c.setJoint('knee', v)),
-      slider('Ankle Angle', LIMITS.ankle, 1, degrees, jointValue('ankle'), (v) => c.setJoint('ankle', v)),
-      button('Lift Foot', c.liftFoot),
-      button('Plant Foot', c.plantFoot),
-      button('Reset Leg', c.resetLeg),
+      slider('Hip Rotation', LIMITS.hip, 1, degrees, jointValue('hip'), (v) => c.setJoint('hip', v), STANDING),
+      slider('Knee Bend', LIMITS.knee, 1, degrees, jointValue('knee'), (v) => c.setJoint('knee', v), STANDING),
+      slider('Ankle Angle', LIMITS.ankle, 1, degrees, jointValue('ankle'), (v) => c.setJoint('ankle', v), STANDING),
+      button('Lift Foot', c.liftFoot, STANDING),
+      button('Plant Foot', c.plantFoot, STANDING),
+      button('Reset Leg', c.resetLeg, STANDING),
     ] },
     { id: 'arm', title: 'Robotic Arm', short: 'Arm', items: [
       slider('Shoulder Angle', LIMITS.shoulder, 1, degrees, (s) => s.arm.shoulder, (v) => c.setArm('shoulder', v)),
@@ -98,6 +98,7 @@ function describeSections(c) {
   ];
 }
 
+const STANDING = { disabled: (s) => s.gait.stepping }; // single legs move only while the robot stands
 const STABILIZE = { tone: 'attention', disabled: (s) => !s.fault.active || s.fault.recovering };
 
 // The five headline moments plus the recovery action, always one click away.
@@ -160,8 +161,8 @@ export function createControls(panel, demoStrip, commands, state, refresh) {
       });
       input.addEventListener('input', act(() => {
         const value = Number(input.value);
-        item.set(value);
-        commands.report(`${item.label}: ${item.format(value)}`);
+        if (item.set(value) === false) input.value = item.get(state); // refused, the reason is in the feedback line
+        else commands.report(`${item.label}: ${item.format(value)}`);
       }));
       syncs.push(() => {
         const value = item.get(state);
@@ -181,7 +182,7 @@ export function createControls(panel, demoStrip, commands, state, refresh) {
         node.append(choice);
       }
       const name = textWriter(node.appendChild(el('span', { className: 'leg-name' })));
-      syncs.push(() => name(LEG_NAMES[state.selectedLeg]));
+      syncs.push(() => name(`${LEG_NAMES[state.selectedLeg]}${state.gait.stepping ? ': locked while moving' : ''}`));
       return node;
     },
   };

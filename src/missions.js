@@ -1,11 +1,17 @@
 // Demos, mission presets, autonomous patrol, fault handling and power states.
 import { ARM_STOWED, POSES } from './state.js';
 import { CLIMB, DEBRIS_SIZE, ZONES } from './environment.js';
+import { angleDelta } from './robot/kinematics.js';
 import { Vector3 } from 'three';
 
 const HUB = { x: 0, z: 0 };
-const HUB_RADIUS = 2.4; // outside of it, routes lead through the clear center
+const HUB_RADIUS = 2.4; // outside of it, routes to another side lead through the clear center
+// Gates at both ends of the climb slabs: whoever passes an `edge` walks straight through its gate,
+// so the outer feet stay off the rubble beside the slabs.
+const GATES = [{ ...CLIMB.start, edge: CLIMB.start.x - 0.5 }, { ...CLIMB.end, edge: CLIMB.end.x + 0.5 }];
 const BOOT_SECONDS = 3.2;
+const CLIMB_HEIGHT = 0.72; // body and step height of the climb demo
+const CLIMB_STEP = 75;
 const PATROL = [{ x: 0.9, z: 0.6 }, { x: -0.7, z: 0.9 }, { x: -0.9, z: -0.8 }, { x: 0.8, z: -0.9 }];
 
 const FAULT_WARNINGS = [
@@ -63,9 +69,14 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
 
   function travel(point, heading) {
     robot.releaseLegs();
+    const { pose } = state;
     const outside = (p) => Math.hypot(p.x, p.z) > HUB_RADIUS;
-    locomotion.follow(outside(state.pose) && outside(point) ? [HUB, point] : [point], heading);
-    return locomotion.arrived;
+    const otherSide = Math.abs(angleDelta(headingTo(HUB, pose), headingTo(HUB, point))) > 0.5;
+    const via = GATES.filter(({ edge }) => (pose.x < edge) !== (point.x < edge));
+    if (outside(pose) && outside(point) && otherSide) via.unshift(HUB);
+    if (point.x > pose.x) via.reverse(); // listed from the center to the far side
+    locomotion.follow([...via, point], heading);
+    return locomotion.standing;
   }
 
   function goToZone(id) {
@@ -73,7 +84,7 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
     return travel(station, headingTo(station, focus));
   }
 
-  // Ends the running script, for example because the user takes over manually.
+  // Ends the running script and stops the robot, for example because the user takes over manually.
   function takeOver() {
     sequencer.cancel();
     if (state.autonomous) {
@@ -82,7 +93,7 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
     }
     if (state.mission?.status === 'active') log(`${state.mission.name} aborted: manual control`, 'warn');
     clearMission();
-    if (state.gait.mode === 'path') locomotion.setMode('idle');
+    locomotion.setMode('idle');
   }
 
   function clearMission() {
@@ -90,15 +101,27 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
     environment.setZone(null);
   }
 
+  // Looks around with the sensor head until the user moves it.
+  function* lookAround(angles, seconds) {
+    for (const yaw of angles) {
+      state.sensors.headYaw = yaw;
+      yield seconds;
+      if (state.sensors.headYaw !== yaw) return;
+    }
+  }
+
   // --- Demos ----------------------------------------------------------------
+  // Returns false if the block could not be gripped.
   function* grabDebris() {
     const { debris } = environment;
     const position = new Vector3().copy(debris.position);
     try {
       state.arm.scripted = true;
       log('Debris removal sequence started');
+      robot.releaseLegs();
       setPose('stable');
       if (arm.release()) yield 0.6; // put down whatever the claw is holding
+      yield robot.settled;
       if (!arm.canReach(position.copy(debris.position))) {
         log('Approaching debris');
         const heading = headingTo(state.pose, position);
@@ -113,7 +136,7 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
       yield 0.55;
       if (!arm.grab()) {
         log('Grip failed: debris out of reach', 'warn');
-        return;
+        return false;
       }
       log('Debris gripped');
       above.y = position.y + 0.42;
@@ -134,6 +157,7 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
       yield 0.35;
       drop.y += 0.3;
       yield () => arm.reach(drop);
+      return true;
     } finally {
       arm.release();
       Object.assign(state.arm, ARM_STOWED, { scripted: false });
@@ -142,20 +166,23 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
 
   function* climb() {
     const stepHeight = state.gait.stepHeight;
-    const west = -Math.PI / 2;
+    const crossing = [CLIMB.start, CLIMB.top, CLIMB.end];
+    if (state.pose.x < CLIMB.top.x) crossing.reverse(); // from the far side, climb back
+    const heading = headingTo(crossing[0], crossing[1]);
     try {
       log('Obstacle climb started: approaching concrete slabs');
-      Object.assign(state.body, { height: 0.72, pitch: 0, roll: 0 });
-      state.gait.stepHeight = 75;
-      yield travel(CLIMB.start, west);
-      yield travel(CLIMB.top, west);
+      Object.assign(state.body, { height: CLIMB_HEIGHT, pitch: 0, roll: 0 });
+      state.gait.stepHeight = CLIMB_STEP;
+      yield travel(crossing[0], heading);
+      yield travel(crossing[1], heading);
       log('Obstacle crest reached: 0.26 m', 'ok');
       yield 1;
-      yield travel(CLIMB.end, west);
+      yield travel(crossing[2], heading);
       log('Obstacle climb complete', 'ok');
     } finally {
-      state.gait.stepHeight = stepHeight;
-      setPose('stable');
+      // Values the user has changed in the meantime stay as they are
+      if (state.gait.stepHeight === CLIMB_STEP) state.gait.stepHeight = stepHeight;
+      if (state.body.height === CLIMB_HEIGHT) setPose('stable');
     }
   }
 
@@ -186,10 +213,7 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
         setPose('crawl');
         log('Low clearance: body lowered to 0.30 m');
         yield goToZone('tunnel');
-        for (const yaw of [35, -35, 0]) {
-          state.sensors.headYaw = yaw;
-          yield 0.9;
-        }
+        yield* lookAround([35, -35, 0], 0.9);
         log('Tunnel blocked after 4 m: rubble at far end', 'warn');
       },
     },
@@ -201,10 +225,7 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
         Object.assign(state.sensors, { headYaw: 0, headPitch: 0, mast: 1.2 });
         log('High clearance pose, camera mast extended to 1.2 m');
         yield goToZone('warehouse');
-        for (const yaw of [40, -40, 0]) {
-          state.sensors.headYaw = yaw;
-          yield 1;
-        }
+        yield* lookAround([40, -40, 0], 1);
         log(`Rack structure mapped: obstacle density ${Math.round(state.telemetry.obstacleDensity)} %`, 'ok');
       },
     },
@@ -218,7 +239,9 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
         yield goToZone('survivor');
         sensors.startScan();
         yield () => !state.scan.active;
+        if (state.scan.progress < 1) return false;
         sensors.markTarget();
+        return true;
       },
     },
     debris: {
@@ -226,7 +249,7 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
       * run() {
         setSensors({ searchLight: true });
         Object.assign(state.sensors, { headYaw: 0, headPitch: -22, mast: 0.3 });
-        yield* grabDebris();
+        return yield* grabDebris();
       },
     },
     systems: {
@@ -246,9 +269,9 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
   };
 
   function* withStatus(mission) {
-    yield* mission.run();
-    state.mission.status = 'complete';
-    log(`${mission.name} complete`, 'ok');
+    const failed = (yield* mission.run()) === false;
+    state.mission.status = failed ? 'incomplete' : 'complete';
+    log(`${mission.name} ${state.mission.status}`, failed ? 'warn' : 'ok');
   }
 
   // --- Fault and power ------------------------------------------------------
@@ -304,6 +327,8 @@ export function createMissions(store, { environment, robot, arm, sensors, drone 
     startMission(id) {
       const mission = missions[id];
       sequencer.cancel();
+      sensors.stopScan();
+      locomotion.setMode('idle');
       state.mission = { id, name: mission.name, status: 'active' };
       environment.setZone(mission.zone);
       log(`Mission started: ${mission.name}`);

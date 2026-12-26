@@ -1,7 +1,7 @@
 // One parametric leg module, instantiated six times.
 // Hierarchy: leg_<ID> > hipJoint > upperLeg > kneeJoint > lowerLeg > ankleJoint > foot
 import * as THREE from 'three';
-import { solveTwoLink, raiseToClear, degToRad } from './kinematics.js';
+import { solveTwoLink, raiseToClear, clamp, degToRad } from './kinematics.js';
 import { box, cylinder, mesh, group, createPiston } from './materials.js';
 
 export const LEG = { coxa: 0.13, femur: 0.66, tibia: 0.84, foot: 0.1, pad: 0.085, stance: 0.62 };
@@ -14,8 +14,16 @@ const MOUNTS = {
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
+const X_AXIS = new THREE.Vector3(1, 0, 0);
 const local = new THREE.Vector3();
 const up = new THREE.Vector3();
+const point = new THREE.Vector3();
+
+// Outline of the foot pad in the ankle frame: lower and upper rim.
+const PAD_OUTLINE = [LEG.foot, LEG.foot - 0.032].flatMap((depth) => Array.from({ length: 12 }, (_, i) => {
+  const a = (i / 12) * Math.PI * 2;
+  return new THREE.Vector3(Math.cos(a) * LEG.pad, -depth, Math.sin(a) * LEG.pad);
+}));
 
 // Geometry is identical for all legs, so the six instances share it.
 function buildParts(m) {
@@ -106,7 +114,7 @@ export function createLeg(id, m) {
     up.copy(upInBody)
       .applyAxisAngle(Y_AXIS, -(mountYaw + side * out.hip))
       .applyAxisAngle(Z_AXIS, -(out.lift - out.knee));
-    out.swivel = Math.asin(THREE.MathUtils.clamp(up.z, -1, 1));
+    out.swivel = Math.asin(clamp(up.z, -1, 1));
     return Math.atan2(-up.x, up.y);
   }
 
@@ -130,16 +138,26 @@ export function createLeg(id, m) {
       return out;
     },
 
-    // Keeps a manually posed leg from pushing its foot through the floor.
+    // Raises the leg until knee, ankle and the whole foot pad are above `groundY`, whatever the
+    // angles of the body and the joints are.
     clearGround(out, upInBody, bodyY, groundY) {
       levelFoot(out, upInBody);
-      const direction = mountYaw + side * out.hip;
-      const reachY = Math.cos(direction) * upInBody.x - Math.sin(direction) * upInBody.z;
+      up.copy(upInBody).applyAxisAngle(Y_AXIS, -(mountYaw + side * out.hip)); // world up in the hip frame
+      const { x: reachY, y: upY, z: sideY } = up;
       const originY = bodyY + root.position.dot(upInBody) + LEG.coxa * reachY;
-      const footClearance = LEG.foot * Math.cos(out.ankle) + LEG.pad * Math.abs(Math.sin(out.ankle));
-      out.lift = raiseToClear(out.lift,
-        LEG.femur + LEG.tibia * Math.cos(out.knee), -LEG.tibia * Math.sin(out.knee),
-        originY, reachY, upInBody.y, groundY + footClearance);
+      const clear = (p, margin) => {
+        out.lift = raiseToClear(out.lift, p.x, p.y, originY + p.z * sideY, reachY, upY, groundY + margin);
+      };
+      clear(point.set(LEG.femur, 0, 0), 0.075);
+      const shin = (p) => {
+        p.x += LEG.tibia;
+        p.applyAxisAngle(Z_AXIS, -out.knee).x += LEG.femur;
+        return p;
+      };
+      clear(shin(point.set(0, 0, 0)), 0.065);
+      for (const rim of PAD_OUTLINE) {
+        clear(shin(point.copy(rim).applyAxisAngle(X_AXIS, out.swivel).applyAxisAngle(Z_AXIS, out.ankle)), 0);
+      }
     },
 
     // Writes `angles` to the joint hierarchy.

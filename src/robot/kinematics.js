@@ -3,6 +3,8 @@ import { MathUtils } from 'three';
 
 export const { clamp, damp, degToRad, radToDeg } = MathUtils;
 
+const EARLY = 0.8; // see raiseToClear
+
 export const easeInOut = (t) => t * t * (3 - 2 * t);
 
 // Eased servo motion with a speed limit. Frame-rate independent.
@@ -32,9 +34,13 @@ export function solveTwoLink(reach, up, lengthA, lengthB) {
 // Raises the root angle of a rigid planar chain just enough to keep its tip above `minY`.
 // (tipX, tipY): tip in the chain frame at root angle 0.
 // originY: world height of the root joint. reachY / upY: world-Y share of the chain axes.
+// A tip that hangs almost straight down is moved outwards early: at the lowest point of its circle
+// a tiny change in length would otherwise throw the chain to one side.
 export function raiseToClear(root, tipX, tipY, originY, reachY, upY, minY) {
   const amplitude = Math.hypot(tipX, tipY) * Math.hypot(reachY, upY);
   const phase = Math.atan2(tipY, tipX) + Math.atan2(reachY, upY);
-  if (originY + amplitude * Math.sin(root + phase) >= minY) return root;
-  return Math.asin(clamp((minY - originY) / amplitude, -1, 1)) - phase;
+  const depth = (originY - minY) / amplitude;
+  const lowest = depth > EARLY ? -Math.asin(EARLY) - (depth - EARLY) / Math.sqrt(1 - EARLY ** 2)
+    : -Math.asin(Math.max(depth, -1));
+  return Math.max(root, lowest - phase);
 }

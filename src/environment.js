@@ -2,7 +2,7 @@
 // the liftable debris block and the abstract heat-signature target.
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { damp } from './robot/kinematics.js';
+import { clamp, damp } from './robot/kinematics.js';
 import { glowTexture, hazardTexture, standard } from './robot/materials.js';
 
 // Stage positions. `station`: where the robot stands, `focus`: what it looks at.
@@ -23,6 +23,7 @@ const SLABS = [
   { x: -4.25, z: 0, hx: 0.65, hz: 1.7, top: 0.26 },
   { x: -5.2, z: 0, hx: 0.35, hz: 1.6, top: 0.13 },
 ];
+const PAD_SPACE = 0.1; // foot pad radius plus margin
 export const CLIMB = { start: { x: -1.5, z: 0 }, top: { x: -4.25, z: 0 }, end: { x: -7, z: 0 } };
 
 // Seeded random numbers keep the arena identical on every load.
@@ -282,6 +283,18 @@ export function createEnvironment(scene) {
   debris.add(band);
   let fallSpeed = 0;
 
+  // Everything a foot can bump into: { x, z, hx, hz, top }
+  const debrisBox = { hx: 0.125, hz: 0.125 };
+  const slabsAndDebris = [...SLABS, debrisBox];
+  function barriers() {
+    if (debris.parent !== scene) return SLABS; // the block is in the claw
+    const { x, y, z } = debris.position;
+    Object.assign(debrisBox, { x, z, top: y + 0.1 });
+    return slabsAndDebris;
+  }
+  // Distance from a point to the footprint of a barrier, negative inside.
+  const gapTo = (b, x, z) => Math.max(Math.abs(x - b.x) - b.hx, Math.abs(z - b.z) - b.hz);
+
   // --- Abstract heat signature ----------------------------------------------
   const heatMaterial = new THREE.ShaderMaterial({
     transparent: true, depthWrite: false,
@@ -366,26 +379,40 @@ export function createEnvironment(scene) {
   root.add(dust);
 
   const environment = {
-    root, target, debris, obstacles,
+    root, target, debris, obstacles, barriers,
     scanPoints: new Float32Array(scanPoints),
 
     heightAt(x, z) {
       let height = 0;
       for (const s of SLABS) {
-        if (Math.abs(x - s.x) <= s.hx && Math.abs(z - s.z) <= s.hz) height = Math.max(height, s.top);
+        if (gapTo(s, x, z) <= 0) height = Math.max(height, s.top);
       }
       return height;
     },
 
-    // Shifts a landing point off the debris block.
-    clearDebris(point) {
-      if (debris.parent !== scene) return;
-      const dx = point.x - debris.position.x, dz = point.z - debris.position.z;
-      const distance = Math.hypot(dx, dz);
-      if (distance >= 0.2) return;
-      const scale = 0.2 / (distance || 1);
-      point.x = debris.position.x + (distance ? dx : 1) * scale;
-      point.z = debris.position.z + dz * scale;
+    // Same as `heightAt` with ramps instead of edges, so nothing that follows it can jump.
+    // `debrisShare` (0 to 1) fades in the loose debris block.
+    softHeightAt(x, z, debrisShare = 0) {
+      let height = 0;
+      for (const b of barriers()) {
+        const near = clamp(1 - (gapTo(b, x, z) - PAD_SPACE) / 0.3, 0, 1);
+        height = Math.max(height, b.top * near * (b === debrisBox ? debrisShare : 1));
+      }
+      return height;
+    },
+
+    // Moves a landing point off slab edges and debris, so the whole pad finds level ground.
+    placeFoot(point) {
+      for (const b of barriers()) {
+        const gap = gapTo(b, point.x, point.z);
+        const stepOn = b !== debrisBox && gap < PAD_SPACE / 2;
+        if (gap >= PAD_SPACE || (stepOn && gap <= 0)) continue;
+        const shift = stepOn ? -gap - 0.02 : PAD_SPACE - gap;
+        const dx = point.x - b.x, dz = point.z - b.z;
+        if (Math.abs(dx) - b.hx > Math.abs(dz) - b.hz) point.x += Math.sign(dx) * shift;
+        else point.z += (Math.sign(dz) || 1) * shift;
+      }
+      point.y = environment.heightAt(point.x, point.z);
     },
 
     resetDebris() {

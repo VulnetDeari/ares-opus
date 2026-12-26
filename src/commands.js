@@ -34,6 +34,14 @@ export function createCommands(store, { stage, environment, robot, arm, sensors,
 
   const leg = () => LEG_NAMES[state.selectedLeg].toLowerCase();
 
+  // A single leg can be moved only while the robot stands and the other feet hold it.
+  function legIsFree() {
+    if (state.gait.stepping) say('Leg control is locked while the robot is moving', 'warn');
+    else if (!robot.canLift(state.selectedLeg)) say(`The ${leg()} foot has to stay down: the other feet would not hold the robot`, 'warn');
+    else return true;
+    return false;
+  }
+
   return {
     report: (text) => say(text),
 
@@ -52,8 +60,8 @@ export function createCommands(store, { stage, environment, robot, arm, sensors,
     },
     zeroPose() {
       missions.takeOver();
+      sensors.stopScan();
       robot.releaseLegs();
-      locomotion.setMode('idle');
       missions.setPose('stable');
       state.body.yaw = 0;
       arm.release();
@@ -77,9 +85,9 @@ export function createCommands(store, { stage, environment, robot, arm, sensors,
 
     // Body
     setBody(key, value) {
-      if (key === 'yaw' && state.gait.mode !== 'idle') {
-        missions.takeOver();
-        locomotion.setMode('idle');
+      if (key === 'yaw') { // turning needs all legs and ends any running sequence
+        if (state.activity || state.gait.mode !== 'idle') missions.takeOver();
+        robot.releaseLegs();
       }
       state.body[key] = value;
     },
@@ -91,12 +99,11 @@ export function createCommands(store, { stage, environment, robot, arm, sensors,
     startWalk: () => startGait('walk', 'Walk cycle started: alternating tripod gait'),
     stopWalk() {
       missions.takeOver();
-      locomotion.setMode('idle');
       log('Walk cycle stopped');
     },
     crawlForward() {
-      missions.setPose('crawl');
       startGait('crawl', 'Crawling forward at 0.30 m');
+      missions.setPose('crawl'); // after the takeover, because an aborted sequence restores its own pose
     },
     rotateInPlace: () => startGait('rotate', 'Rotating in place'),
     obstacleClimb: () => missions.startClimb(),
@@ -109,16 +116,27 @@ export function createCommands(store, { stage, environment, robot, arm, sensors,
       state.selectedLeg = id;
       say(`${LEG_NAMES[id]} leg selected`);
     },
-    setJoint: (joint, value) => robot.setJoint(state.selectedLeg, joint, value),
+    // Returns false if the input was refused.
+    setJoint(joint, value) {
+      if (!legIsFree()) return false;
+      robot.setJoint(state.selectedLeg, joint, value);
+      return true;
+    },
     liftFoot() {
+      if (!legIsFree()) return;
       robot.liftFoot(state.selectedLeg);
       log(`Lifting ${leg()} foot`);
     },
     plantFoot() {
+      if (!state.legs[state.selectedLeg].manual) {
+        say(`The ${leg()} foot is already planted`);
+        return;
+      }
       robot.plantFoot(state.selectedLeg);
       log(`Planting ${leg()} foot`);
     },
     resetLeg() {
+      if (!legIsFree()) return;
       robot.resetLeg(state.selectedLeg);
       log(`${LEG_NAMES[state.selectedLeg]} leg back to neutral stance`);
     },
@@ -150,6 +168,10 @@ export function createCommands(store, { stage, environment, robot, arm, sensors,
     },
     // Sensors
     setSensor(key, value) {
+      if (key === 'headYaw' && state.scan.active) { // the scan steers the head itself
+        sensors.stopScan();
+        if (state.autonomous) missions.takeOver();
+      }
       state.sensors[key] = value;
     },
     // Demo strip: both scans on, or both off if they are already running

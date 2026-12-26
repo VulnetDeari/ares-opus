@@ -70,6 +70,8 @@ export function createArm(scene, state, environment, robot) {
 
   const angles = { base: 0, shoulder: 0, elbow: 0, wristPitch: 0, wrist: 0 };
   let claw = state.arm.claw;
+  let tipMargin = 0.035; // free height below the grip point, larger while the block is in the claw
+  let debrisShare = 0; // the stowed arm avoids the loose block while the robot walks over it
   const local = new THREE.Vector3();
   const tipWorld = new THREE.Vector3();
   const { debris } = environment;
@@ -91,22 +93,22 @@ export function createArm(scene, state, environment, robot) {
     elbowPiston.update(0.12, 0.05, UPPER - ce * 0.04 + se * 0.06, se * 0.04 + ce * 0.06);
   }
 
-  // Keeps elbow and claw above the floor for any slider combination.
+  // Keeps elbow and claw above floor and slabs for any slider combination.
   function clearGround() {
     const up = robot.upInBody;
     const reachY = Math.sin(angles.base) * up.x + Math.cos(angles.base) * up.z;
     const originY = robot.body.position.y + MOUNT.dot(up);
-    armRoot.getWorldPosition(tipWorld);
-    const floor = environment.heightAt(tipWorld.x, tipWorld.z);
     const pitch = angles.wristPitch - angles.elbow;
     const wristX = UPPER + FORE * Math.cos(angles.elbow);
     const wristY = -FORE * Math.sin(angles.elbow);
-    const clear = (x, y, margin) => {
+    const clear = (part, x, y, margin) => {
+      part.getWorldPosition(tipWorld);
+      const floor = environment.softHeightAt(tipWorld.x, tipWorld.z, debrisShare);
       angles.shoulder = raiseToClear(angles.shoulder, x, y, originY, reachY, up.y, floor + margin);
     };
-    clear(UPPER, 0, 0.07);
-    clear(wristX, wristY, 0.06);
-    clear(wristX + GRIP * Math.cos(pitch), wristY + GRIP * Math.sin(pitch), state.arm.holding ? 0.075 : 0.035);
+    clear(elbowJoint, UPPER, 0, 0.07);
+    clear(wristJoint, wristX, wristY, 0.06);
+    clear(tip, wristX + GRIP * Math.cos(pitch), wristY + GRIP * Math.sin(pitch), tipMargin);
   }
 
   return {
@@ -150,12 +152,15 @@ export function createArm(scene, state, environment, robot) {
       if (!state.arm.holding) return false;
       scene.attach(debris);
       state.arm.holding = false;
+      debrisShare = 0; // the claw is still around the block: move away gradually
       return true;
     },
 
     reset() {
       for (const joint of JOINTS) angles[joint] = degToRad(state.arm[joint]);
       claw = state.arm.claw;
+      tipMargin = 0.035;
+      debrisShare = 0;
     },
 
     update(dt) {
@@ -163,6 +168,8 @@ export function createArm(scene, state, environment, robot) {
         angles[joint] = approach(angles[joint], degToRad(state.arm[joint]), 6, 1.7, dt);
       }
       claw = approach(claw, clawTarget(), 8, 1.4, dt);
+      tipMargin = approach(tipMargin, state.arm.holding ? 0.075 : 0.035, 8, 0.2, dt);
+      debrisShare = approach(debrisShare, state.gait.stepping ? 1 : 0, 8, 2, dt);
       clearGround();
       applyPose();
       state.arm.moving = !settled() || Math.abs(claw - clawTarget()) > 0.02;

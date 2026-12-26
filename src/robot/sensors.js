@@ -239,9 +239,20 @@ export function createSensors(scene, store, environment, robot) {
     Math.atan2(environment.target.x - state.pose.x, environment.target.z - state.pose.z));
   const rangeQuality = () => clamp(1.15 - state.target.distance / 9, 0.05, 1);
 
+  // Ends a running scan without a result and leaves the head to its slider.
+  function stopScan() {
+    if (!state.scan.active) return;
+    state.scan.active = false;
+    log('Survivor scan aborted', 'warn');
+  }
+
   function updateScan(dt) {
     const { scan, sensors, target } = state;
     if (!scan.active) return;
+    if (!sensors.thermal) { // the scan needs the thermal camera
+      stopScan();
+      return;
+    }
     scan.progress = Math.min(1, scan.progress + dt / SCAN_SECONDS);
     const bearing = clamp(radToDeg(targetBearing()), -140, 140);
     const sweep = Math.sin(scan.progress * Math.PI * 4) * 55 * (1 - scan.progress);
@@ -275,7 +286,7 @@ export function createSensors(scene, store, environment, robot) {
   }
 
   return {
-    sensorHead, mast, mastCamera, marker,
+    sensorHead, mast, mastCamera, marker, stopScan,
 
     startScan() {
       state.scan.active = true;

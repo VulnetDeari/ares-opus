@@ -35,11 +35,12 @@ function initialState() {
     bootProgress: 0,
     autonomous: false,
     activity: null, // name of the running sequence
-    mission: null, // { id, name, status, zone }
+    mission: null, // { id, name, status: active | complete | incomplete }
     view: { debugFrames: false, wireframe: false, sensorCones: false, droneFeed: false },
     body: { ...POSES.stable, yaw: 0 }, // commanded pose
     pose: { x: 0, z: 0, heading: 0, height: POSES.stable.height }, // actual pose
-    gait: { mode: 'idle', speed: 55, stepHeight: 45 }, // idle | walk | crawl | rotate | path
+    // mode: idle | walk | crawl | rotate | path. `stepping` stays true until all feet are back in place
+    gait: { mode: 'idle', stepping: false, speed: 55, stepHeight: 45 },
     selectedLeg: 'FL',
     legs: Object.fromEntries(LEG_IDS.map((id) => [id, {
       status: 'grounded', // grounded | lifting | moving | error | idle
@@ -97,7 +98,7 @@ export function currentMode(state) {
   if (state.gait.mode === 'walk') return 'Walk cycle';
   if (state.gait.mode === 'crawl') return 'Crawl forward';
   if (state.gait.mode === 'rotate') return 'Rotate in place';
-  if (state.mission) return `${state.mission.name}: complete`;
+  if (state.mission) return `${state.mission.name}: ${state.mission.status}`;
   return 'Standby';
 }
 

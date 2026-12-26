@@ -8,6 +8,19 @@ const FOOT_RADIUS = 1.35; // distance from robot center to the outer feet
 const MAX_STRIDE = 0.42;
 const FREE_WALK_RADIUS = 1.4; // free walking circles inside this clear zone
 const TURN_SPEED = 1.25;
+const PAD_RADIUS = 0.087;
+const MAX_ARC = 0.5; // highest swing arc over an obstacle
+
+// Swing progress at which `easeInOut` reaches the value `s`.
+const easeInverse = (s) => 0.5 - Math.sin(Math.asin(1 - 2 * clamp(s, 0, 1)) / 3);
+
+// Smooth ground: the foot moves in one sweep. Obstacles: up first, then across, then down.
+const SWEEP = { across: (t) => easeInOut(t), at: easeInverse, rise: (t) => Math.sin(Math.PI * t) };
+const HURDLE = {
+  across: (t) => easeInOut(clamp((t - 0.15) / 0.7, 0, 1)),
+  at: (s) => 0.15 + 0.7 * easeInverse(s),
+  rise: (t) => 1 - (1 - 2 * t) ** 4,
+};
 
 export function createLocomotion(state, legs, terrain) {
   const velocity = { forward: 0, turn: 0 };
@@ -15,6 +28,7 @@ export function createLocomotion(state, legs, terrain) {
   const feet = LEG_IDS.map((id) => ({
     id, home: legs[id].home, tripod: TRIPOD_A.includes(id) ? 0 : 1,
     pos: new Vector3(), from: new Vector3(), groundY: 0, swinging: false,
+    goal: new Vector3(), aim: new Vector3(), arc: 0, style: SWEEP, // current swing
   }));
   const landing = new Vector3();
   const beat = { active: false, tripod: 0, t: 0, rate: 0 };
@@ -30,13 +44,41 @@ export function createLocomotion(state, legs, terrain) {
     const sin = Math.sin(heading), cos = Math.cos(heading);
     out.x = state.pose.x + Math.sin(mid) * travel + cos * foot.home.x + sin * foot.home.z;
     out.z = state.pose.z + Math.cos(mid) * travel - sin * foot.home.x + cos * foot.home.z;
-    terrain.clearDebris(out);
-    out.y = terrain.heightAt(out.x, out.z);
+    terrain.placeFoot(out);
     return out;
   }
 
   const needsStep = (foot) => !state.legs[foot.id].manual
     && Math.hypot(homeAhead(foot, 0, landing).x - foot.pos.x, landing.z - foot.pos.z) > 0.035;
+
+  // Calls `visit(top, enter, leave)` for each obstacle under a swing, with its share of the way.
+  function eachCrossing({ from, aim }, visit) {
+    for (const b of terrain.barriers()) {
+      let enter = 0, leave = 1;
+      for (const [axis, half] of [['x', b.hx], ['z', b.hz]]) {
+        const travel = aim[axis] - from[axis] || 1e-9;
+        const near = (b[axis] - Math.sign(travel) * (half + PAD_RADIUS) - from[axis]) / travel;
+        const far = (b[axis] + Math.sign(travel) * (half + PAD_RADIUS) - from[axis]) / travel;
+        enter = Math.max(enter, near);
+        leave = Math.min(leave, far);
+      }
+      if (enter < leave) visit(b.top, enter, leave);
+    }
+  }
+
+  // Arc height that carries the pad over every edge on its way.
+  function arcFor(foot, lift) {
+    const { from, aim, style } = foot;
+    let arc = lift;
+    eachCrossing(foot, (top, enter, leave) => {
+      for (const s of [enter, leave]) {
+        if (s === 0 || s === 1) continue; // the foot starts or ends on top
+        const t = style.at(s);
+        arc = Math.max(arc, (top + 0.02 - from.y - (aim.y - from.y) * s) / style.rise(t));
+      }
+    });
+    return Math.min(arc, Math.max(lift, MAX_ARC));
+  }
 
   function startBeat(tripod, moving) {
     beat.active = true;
@@ -47,16 +89,19 @@ export function createLocomotion(state, legs, terrain) {
       if (moving || needsStep(foot)) {
         foot.swinging = true;
         foot.from.copy(foot.pos);
+        foot.arc = null;
       }
     }
   }
 
-  function updateGait(dt) {
-    const footSpeed = Math.abs(velocity.forward) + Math.abs(velocity.turn) * FOOT_RADIUS;
-    const moving = footSpeed > 0.02;
+  const footSpeed = () => Math.abs(velocity.forward) + Math.abs(velocity.turn) * FOOT_RADIUS;
+  const beatRate = () => clamp(footSpeed() / MAX_STRIDE, 1.7, 3.6);
+
+  function updateGait(dt, ready) {
+    const moving = footSpeed() > 0.02;
     if (moving) settling = true;
 
-    if (!beat.active) {
+    if (!beat.active && ready) {
       if (moving) startBeat(beat.tripod, true);
       else if (settling) {
         const waiting = feet.find(needsStep);
@@ -66,19 +111,28 @@ export function createLocomotion(state, legs, terrain) {
     }
     if (!beat.active) return;
 
-    beat.rate = clamp(footSpeed / MAX_STRIDE, 1.7, 3.6);
+    beat.rate = beatRate();
     beat.t = Math.min(1, beat.t + dt * beat.rate);
     const ahead = moving ? (1 - beat.t + 0.5) / beat.rate : 0;
     const lift = 0.05 + (state.gait.stepHeight / 100) * 0.3;
 
     for (const foot of feet) {
       if (!foot.swinging) continue;
-      homeAhead(foot, ahead, landing);
-      const s = easeInOut(beat.t);
       const legLift = state.legs[foot.id].status === 'error' ? lift * 0.45 : lift;
-      foot.pos.lerpVectors(foot.from, landing, s);
-      foot.pos.y += Math.sin(Math.PI * beat.t) * legLift;
-      foot.groundY = foot.from.y + (landing.y - foot.from.y) * s;
+      if (beat.t < 0.6) homeAhead(foot, ahead, foot.goal); // the last part of a swing keeps its landing point
+      if (foot.arc === null) { // first frame of the swing
+        foot.aim.copy(foot.goal);
+        foot.style = SWEEP;
+        eachCrossing(foot, () => { foot.style = HURDLE; });
+        foot.arc = arcFor(foot, legLift);
+      } else {
+        foot.aim.lerp(foot.goal, beat.t === 1 ? 1 : 1 - Math.exp(-30 * dt));
+        foot.arc = damp(foot.arc, arcFor(foot, legLift), 30, dt);
+      }
+      const s = foot.style.across(beat.t);
+      foot.pos.lerpVectors(foot.from, foot.aim, s);
+      foot.groundY = foot.pos.y;
+      foot.pos.y += foot.style.rise(beat.t) * foot.arc;
       if (beat.t === 1) foot.swinging = false;
     }
     if (beat.t === 1) {
@@ -130,7 +184,9 @@ export function createLocomotion(state, legs, terrain) {
     const distance = Math.hypot(state.pose.x, state.pose.z);
     if (distance < FREE_WALK_RADIUS) return { forward: cruise, turn: 0 };
     const error = angleDelta(state.pose.heading, Math.atan2(-state.pose.x, -state.pose.z));
-    const speed = distance > FREE_WALK_RADIUS + 0.9 ? Math.max(0, Math.cos(error)) : 1;
+    // Slows down while it still heads outwards, so the feet stay off the rubble at any speed
+    const edge = clamp((distance - FREE_WALK_RADIUS) / 0.6, 0, 1);
+    const speed = 1 - edge * (1 - Math.max(0, Math.cos(error)));
     return { forward: cruise * speed, turn: cruise ? clamp(error * 1.6, -1, 1) : 0 };
   }
 
@@ -148,8 +204,11 @@ export function createLocomotion(state, legs, terrain) {
     }
   }
 
+  const standing = () => state.gait.mode === 'idle' && !beat.active && !settling;
+
   function setMode(mode) {
     state.gait.mode = mode;
+    if (mode !== 'idle') state.gait.stepping = true;
     if (mode !== 'path') path = [];
     if (mode === 'idle') state.body.yaw = radToDeg(state.pose.heading);
   }
@@ -157,13 +216,13 @@ export function createLocomotion(state, legs, terrain) {
   return {
     feet, support, setMode,
 
-    // Queues waypoints and a final heading, then reports arrival through `arrived()`.
+    // Queues waypoints and a final heading. `standing()` reports the arrival.
     follow(points, heading) {
       setMode('path');
       path = points;
       finalHeading = heading;
     },
-    arrived: () => state.gait.mode !== 'path' && !beat.active && !settling,
+    standing,
 
     // Stops at once: swinging feet still land, no further steps are taken.
     halt() {
@@ -175,7 +234,7 @@ export function createLocomotion(state, legs, terrain) {
     // Puts one foot down at the given spot (used when manual leg control ends).
     plant(id, x, z) {
       const foot = feet.find((f) => f.id === id);
-      foot.pos.set(x, terrain.heightAt(x, z), z);
+      terrain.placeFoot(foot.pos.set(x, 0, z));
       foot.groundY = foot.pos.y;
       foot.swinging = false;
     },
@@ -195,9 +254,10 @@ export function createLocomotion(state, legs, terrain) {
       Object.assign(support, { y: 0, pitch: 0, roll: 0 });
     },
 
-    update(dt) {
+    // `ready`: false while a leg is still on its way down, so the robot waits with all other feet planted.
+    update(dt, ready) {
       if (state.power === 'online') {
-        const command = drive();
+        const command = ready ? drive() : { forward: 0, turn: 0 };
         velocity.forward = damp(velocity.forward, command.forward, 8, dt);
         velocity.turn = damp(velocity.turn, command.turn, 8, dt);
       } else velocity.forward = velocity.turn = 0;
@@ -207,8 +267,15 @@ export function createLocomotion(state, legs, terrain) {
       state.pose.z += Math.cos(state.pose.heading) * velocity.forward * dt;
       if (state.gait.mode !== 'idle') state.body.yaw = radToDeg(state.pose.heading);
 
-      updateGait(dt);
+      updateGait(dt, ready);
       updateSupport(dt);
+      state.gait.stepping = !standing();
+    },
+
+    // Half a stride in the robot frame: a planted foot moves between `home + out` and `home - out`.
+    strideOf(foot, out) {
+      const seconds = 0.5 / beatRate();
+      return out.set(velocity.turn * foot.home.z, 0, velocity.forward - velocity.turn * foot.home.x).multiplyScalar(seconds);
     },
 
     // Swing progress of a foot: null while planted.

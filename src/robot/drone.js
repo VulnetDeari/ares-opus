@@ -1,12 +1,19 @@
 // Scout drone: docked > launching > hovering > orbiting > recalling > docked
 import * as THREE from 'three';
-import { approach } from './kinematics.js';
+import { angleDelta, approach, clamp, easeInOut } from './kinematics.js';
 import { box, cylinder, glowTexture, group, mesh } from './materials.js';
 
 const HOVER_SECONDS = 1.6;
 const ORBIT_SPEED = 1.5; // m/s along the orbit
+const FLIGHT_SPEED = 2.4;
+const SPRING = 2.6; // 1/s, how fast a new target is joined
+const LOW_ALTITUDE = 1.75;
+const HIGH_ALTITUDE = 3.15; // clears the tunnel portal and the racks
+// Start and landing lane in the dock frame. It leans away from the mast, whatever the tilt of the robot is.
+const LANE = new THREE.Vector3(0, Math.cos(0.2), -Math.sin(0.2));
 
-export function createDrone(scene, store, robot) {
+// `tips`: outermost points of the robot that the drone has to stay clear of.
+export function createDrone(scene, store, robot, tips) {
   const { state, log } = store;
   const m = robot.materials;
 
@@ -54,9 +61,25 @@ export function createDrone(scene, store, robot) {
   const dock = new THREE.Vector3();
   const dockRotation = new THREE.Quaternion();
   const flightRotation = new THREE.Quaternion();
+  const attitude = new THREE.Quaternion(); // smoothed flight attitude
   const euler = new THREE.Euler(0, 0, 0, 'YXZ');
   const lookTarget = new THREE.Vector3();
+  const lane = new THREE.Vector3(); // lane direction in the world
+  const side = new THREE.Vector3();
+  const before = { dock: new THREE.Vector3(), lane: new THREE.Vector3(), x: 0, z: 0 }; // robot pose one step earlier
+  const velocity = new THREE.Vector3();
+  const target = new THREE.Vector3();
+  const feed = new THREE.Vector3(); // velocity of the target
+  const slack = new THREE.Vector3(); // remaining distance to the target and its speed
+  const slackSpeed = new THREE.Vector3();
+  const point = new THREE.Vector3();
+  let along = 0; // distance from the dock on the lane
+  let inLane = true;
+  let route = ''; // what the drone currently follows
+  let joined = '';
   let orbitAngle = 0;
+  let orbitRadius = 0;
+  let altitude = 0;
   let hoverTime = 0;
   let rotorSpeed = 0;
   let yaw = 0;
@@ -66,21 +89,117 @@ export function createDrone(scene, store, robot) {
     if (message) log(message, level);
   }
 
-  function flyTo(x, y, z, dt) {
-    position.x = approach(position.x, x, 2.4, 2.4, dt);
-    position.y = approach(position.y, y, 2.6, 1.2, dt);
-    position.z = approach(position.z, z, 2.4, 2.4, dt);
+  // Follows `target`, which itself moves with the velocity `feed`. Only the distance to it is damped,
+  // so the drone does not trail behind a walking robot. A new target is joined at the current speed.
+  function steer(dt) {
+    if (route !== joined) {
+      slack.subVectors(position, target);
+      slackSpeed.subVectors(velocity, feed);
+      joined = route;
+    }
+    slackSpeed.addScaledVector(slack, -(SPRING ** 2) * dt).multiplyScalar(1 / (1 + 2 * SPRING * dt));
+    slack.addScaledVector(slackSpeed, dt);
+    position.addVectors(target, slack);
+    velocity.addVectors(feed, slackSpeed);
   }
 
-  // Wide orbits and orbits next to structures fly above the tunnel portal.
-  function cruiseAltitude() {
-    const { x, z } = state.pose;
-    return Math.hypot(x, z) > 2 || state.drone.radius > 3.2 ? 3.15 : 1.75;
+  // Aims at the lane point `along` meters from the dock. The lane moves and tilts with the robot.
+  function aimAtLane(climbSpeed, dt) {
+    route = `lane ${state.drone.phase}`;
+    target.copy(dock).addScaledVector(lane, along);
+    feed.copy(target).sub(before.dock).addScaledVector(before.lane, -along).divideScalar(dt)
+      .addScaledVector(lane, climbSpeed);
   }
 
-  function placeInDock() {
-    position.copy(dock);
-    scoutDrone.quaternion.copy(dockRotation);
+  function aimAtOrbit(angularSpeed, dt) {
+    route = `orbit ${state.drone.phase}`;
+    const sin = Math.sin(orbitAngle), cos = Math.cos(orbitAngle);
+    target.set(state.pose.x + sin * orbitRadius, altitude, state.pose.z + cos * orbitRadius);
+    feed.set((state.pose.x - before.x) / dt + cos * orbitRadius * angularSpeed, 0,
+      (state.pose.z - before.z) / dt - sin * orbitRadius * angularSpeed);
+  }
+
+  // The closer the orbit gets to portal and racks, the higher it is. The same holds for the tips of
+  // arm and mast, if they lean out far enough to cross the orbit.
+  function wantedAltitude() {
+    const { pose, drone } = state;
+    const radius = Math.max(orbitRadius, drone.radius);
+    const between = (from, to, share) => from + (to - from) * clamp(share, 0, 1);
+    let height = between(LOW_ALTITUDE, HIGH_ALTITUDE, (Math.hypot(pose.x, pose.z) + radius - 2.5) / 1.2);
+    for (const tip of tips) {
+      tip.getWorldPosition(point);
+      const out = Math.hypot(point.x - pose.x, point.z - pose.z);
+      height = Math.max(height, between(LOW_ALTITUDE, point.y + 0.45, out - radius + 1.6));
+    }
+    return height;
+  }
+
+  function climbLane(dt) {
+    const last = along;
+    along = approach(along, (altitude - dock.y) / lane.y, 2.4, Math.min(1.3, along * 3 + 0.2), dt);
+    aimAtLane((along - last) / dt, dt);
+  }
+
+  // Comes down the lane, but only while the drone is close to it.
+  function sinkInLane(dt) {
+    const last = along;
+    if (slack.length() < 0.25) along = Math.max(0, along - Math.min(1.1, along * 2.5 + 0.08) * dt);
+    aimAtLane((along - last) / dt, dt);
+  }
+
+  function fly(dt) {
+    const { drone, pose } = state;
+    altitude = approach(altitude, wantedAltitude(), 3, 2, dt);
+    switch (drone.phase) {
+      case 'launching':
+        climbLane(dt);
+        if (altitude - position.y < 0.08) {
+          hoverTime = 0;
+          setPhase('hovering');
+        }
+        break;
+      case 'hovering':
+        climbLane(dt);
+        target.y += Math.sin(hoverTime * 4) * 0.05;
+        hoverTime += dt;
+        if (hoverTime > HOVER_SECONDS) {
+          orbitAngle = pose.heading + Math.PI;
+          orbitRadius = Math.hypot(position.x - pose.x, position.z - pose.z);
+          setPhase('orbiting', `Drone orbit established: radius ${drone.radius.toFixed(1)} m`);
+        }
+        break;
+      case 'orbiting': {
+        const turn = ORBIT_SPEED / Math.max(orbitRadius, drone.radius);
+        orbitAngle += turn * dt;
+        orbitRadius = approach(orbitRadius, drone.radius, 1.5, 1, dt);
+        aimAtOrbit(turn, dt);
+        target.y += Math.sin(state.time * 1.3) * 0.08;
+        break;
+      }
+      case 'recalling':
+        if (inLane) sinkInLane(dt);
+        else { // around the robot to its rear, clear of mast and arm
+          const rest = angleDelta(orbitAngle, pose.heading + Math.PI);
+          const limit = FLIGHT_SPEED / orbitRadius;
+          const turn = clamp(rest * 3, -limit, limit);
+          orbitAngle += turn * dt;
+          aimAtOrbit(turn, dt);
+          along = (altitude - dock.y) / lane.y;
+          inLane = Math.abs(rest) < 0.15;
+        }
+        if (along === 0 && slack.length() < 0.015) setPhase('docked', 'Drone docked', 'ok');
+        break;
+    }
+    steer(dt);
+
+    const orbiting = drone.phase === 'orbiting';
+    const course = orbiting ? orbitAngle + Math.PI / 2 : pose.heading;
+    yaw = approach(yaw, yaw + angleDelta(yaw, course), 4, 3, dt);
+    euler.set(orbiting ? 0.1 : 0, yaw, orbiting ? 0.12 : 0);
+    attitude.slerp(flightRotation.setFromEuler(euler), 1 - Math.exp(-4 * dt));
+    // Near the deck the drone takes over the tilt of the dock.
+    const deck = orbiting || !inLane ? 0 : 1 - easeInOut(clamp((along - 0.05) / 0.5, 0, 1));
+    scoutDrone.quaternion.slerpQuaternions(attitude, dockRotation, deck);
   }
 
   return {
@@ -88,9 +207,13 @@ export function createDrone(scene, store, robot) {
 
     launch() {
       yaw = state.pose.heading;
+      attitude.copy(dockRotation);
+      orbitRadius = 0;
+      altitude = wantedAltitude();
       setPhase('launching', 'Drone launched', 'ok');
     },
     recall() {
+      inLane = state.drone.phase !== 'orbiting';
       setPhase('recalling', 'Drone recalled: returning to dock');
     },
     reset() {
@@ -101,53 +224,25 @@ export function createDrone(scene, store, robot) {
       const { drone, pose } = state;
       droneDock.updateWorldMatrix(true, false);
       droneDock.matrixWorld.decompose(dock, dockRotation, lookTarget);
-      dock.y += 0.01;
-      const altitude = cruiseAltitude();
-
-      switch (drone.phase) {
-        case 'docked':
-          placeInDock();
-          break;
-        case 'launching':
-          flyTo(dock.x, altitude, dock.z, dt);
-          if (altitude - position.y < 0.08) {
-            hoverTime = 0;
-            setPhase('hovering');
-          }
-          break;
-        case 'hovering':
-          flyTo(dock.x, altitude + Math.sin(hoverTime * 4) * 0.05, dock.z, dt);
-          hoverTime += dt;
-          if (hoverTime > HOVER_SECONDS) {
-            orbitAngle = pose.heading + Math.PI;
-            setPhase('orbiting', `Drone orbit established: radius ${drone.radius.toFixed(1)} m`);
-          }
-          break;
-        case 'orbiting': {
-          orbitAngle += (ORBIT_SPEED / drone.radius) * dt;
-          const x = pose.x + Math.sin(orbitAngle) * drone.radius;
-          const z = pose.z + Math.cos(orbitAngle) * drone.radius;
-          flyTo(x, altitude + Math.sin(state.time * 1.3) * 0.08, z, dt);
-          yaw = orbitAngle + Math.PI / 2;
-          break;
-        }
-        case 'recalling': {
-          const offset = Math.hypot(position.x - dock.x, position.z - dock.z);
-          flyTo(dock.x, offset < 0.05 ? dock.y : Math.max(position.y, dock.y + 1), dock.z, dt);
-          yaw = approach(yaw, pose.heading + Math.round((yaw - pose.heading) / (2 * Math.PI)) * 2 * Math.PI, 3, 3, dt);
-          if (position.y - dock.y < 0.012) {
-            placeInDock();
-            setPhase('docked', 'Drone docked', 'ok');
-          }
-          break;
-        }
+      lane.copy(LANE).applyQuaternion(dockRotation);
+      side.set(Math.cos(pose.heading), 0, -Math.sin(pose.heading));
+      lane.addScaledVector(side, -lane.dot(side)).normalize(); // never sideways into the knees of a low robot
+      dock.addScaledVector(lane, 0.01);
+      if (dt > 0 && drone.phase !== 'docked') fly(dt);
+      else {
+        position.copy(dock);
+        scoutDrone.quaternion.copy(dockRotation);
+        along = 0;
+        joined = 'lane launching'; // lifts off without any distance to the lane
+        slack.set(0, 0, 0);
+        slackSpeed.set(0, 0, 0);
       }
+      before.dock.copy(dock);
+      before.lane.copy(lane);
+      before.x = pose.x;
+      before.z = pose.z;
 
       const airborne = drone.phase !== 'docked';
-      if (airborne) {
-        euler.set(drone.phase === 'orbiting' ? 0.1 : 0, yaw, drone.phase === 'orbiting' ? 0.12 : 0);
-        scoutDrone.quaternion.slerp(flightRotation.setFromEuler(euler), 1 - Math.exp(-4 * dt));
-      }
       beacon.material.opacity = airborne ? 0.75 + 0.2 * Math.sin(state.time * 5) : 0;
       rotorSpeed = approach(rotorSpeed, airborne ? 42 : 0, 3, 60, dt);
       for (const rotor of rotors) rotor.rotation.y += rotorSpeed * dt;
